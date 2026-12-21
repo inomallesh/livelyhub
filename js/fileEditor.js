@@ -4,6 +4,8 @@ import {
   releaseFileLock,
   updateFileContent,
   watchFile,
+  isLockActive,
+  sanitizeColor,
   LOCK_IDLE_TIMEOUT_MS,
   WARNING_WINDOW_MS,
 } from "./roomUtils.js";
@@ -124,6 +126,7 @@ function createPane(paneId, isDark) {
         // self-corrects moments later via handleFileUpdate if the claim
         // actually lost a race to someone else.
         session.lock = { userId: me.userId, name: me.name, color: me.color, lastActiveAt: Date.now() };
+        session.pendingClaim = true;
         for (const pid of ["left", "right"]) {
           const p = panes[pid];
           if (p && p.fileId === fileId) {
@@ -131,10 +134,36 @@ function createPane(paneId, isDark) {
             updatePaneChrome(p, session);
           }
         }
+        renderTabs();
         if (getActiveFileId() === fileId) renderSharedStatus();
         scheduleLockTimers(fileId, session);
 
-        claimFileLock(code, fileId, me.userId, me.color);
+        claimFileLock(code, fileId, me.userId, me.name, me.color)
+          .then((claimed) => {
+            if (sessions.get(fileId) !== session) return;
+            session.pendingClaim = false;
+            if (!claimed && session.lastRemoteFile) {
+              handleFileUpdate(fileId, session, session.lastRemoteFile);
+            } else if (!claimed) {
+              session.lock = null;
+              for (const pid of ["left", "right"]) {
+                const p = panes[pid];
+                if (p && p.fileId === fileId) {
+                  p.editorInstance.updateOptions({ readOnly: true });
+                  updatePaneChrome(p, session);
+                }
+              }
+              renderTabs();
+              if (getActiveFileId() === fileId) renderSharedStatus();
+            }
+          })
+          .catch(() => {
+            if (sessions.get(fileId) !== session) return;
+            session.pendingClaim = false;
+            if (session.lastRemoteFile) {
+              handleFileUpdate(fileId, session, session.lastRemoteFile);
+            }
+          });
       }
     },
     true // capture phase — runs before Monaco's internal handling
@@ -151,8 +180,7 @@ function createPane(paneId, isDark) {
 
 function isClaimable(session) {
   if (session.decryptFailed) return false;
-  if (!session.lock) return true;
-  return Date.now() - session.lock.lastActiveAt > LOCK_IDLE_TIMEOUT_MS;
+  return !isLockActive(session.lock);
 }
 
 function setActivePane(paneId) {
@@ -160,8 +188,12 @@ function setActivePane(paneId) {
   activePaneId = paneId;
   panes.left.wrap.classList.toggle("pane-active", paneId === "left");
   if (panes.right) panes.right.wrap.classList.toggle("pane-active", paneId === "right");
+  const activeFileId = getActiveFileId();
+  const activeSession = activeFileId ? sessions.get(activeFileId) : null;
+  els.currentFileLabel.textContent = activeSession ? activeSession.name : "No file open";
+  renderTabs();
   renderSharedStatus();
-  listeners.forEach((fn) => fn(getActiveFileId()));
+  listeners.forEach((fn) => fn(activeFileId));
 }
 
 // -------------------- Opening / closing / switching files --------------------
@@ -174,6 +206,10 @@ export async function openFile(fileId, fileName, { split = false } = {}) {
       name: fileName,
       model,
       lock: null,
+      lastRemoteFile: null,
+      pendingClaim: false,
+      updateSeq: 0,
+      editSeq: 0,
       decryptFailed: false,
       applyingRemoteChange: false,
       warnTimer: null,
@@ -213,7 +249,7 @@ function showFileInPane(paneId, fileId) {
 }
 
 function isMine(session) {
-  return session.lock?.userId === me.userId;
+  return session.lock?.userId === me.userId && isLockActive(session.lock);
 }
 
 export function closeTab(fileId) {
@@ -224,11 +260,11 @@ export function closeTab(fileId) {
   if (session.unwatch) session.unwatch();
   clearTimeout(session.warnTimer);
   clearTimeout(session.releaseTimer);
-  session.model.dispose();
   sessions.delete(fileId);
   openOrder = openOrder.filter((id) => id !== fileId);
 
-  // If either pane was showing this file, move it to another open tab (or empty).
+  // Detach the closing model from every pane before disposing it so Monaco
+  // never holds a disposed model reference.
   for (const paneId of ["left", "right"]) {
     const pane = panes[paneId];
     if (pane && pane.fileId === fileId) {
@@ -236,20 +272,27 @@ export function closeTab(fileId) {
       if (next) {
         showFileInPane(paneId, next);
       } else if (paneId === "right") {
+        pane.editorInstance.setModel(null);
+        pane.fileId = null;
         collapseSplit();
       } else {
+        pane.editorInstance.setModel(null);
         pane.fileId = null;
         els.emptyState.style.display = "flex";
         els.panesWrap.style.display = "none";
-        els.currentFileLabel.textContent = "No file open";
       }
     }
   }
 
+  session.model.dispose();
+
   if (activePaneId === "right" && !panes.right) activePaneId = "left";
+  const activeFileId = getActiveFileId();
+  const activeSession = activeFileId ? sessions.get(activeFileId) : null;
+  els.currentFileLabel.textContent = activeSession ? activeSession.name : "No file open";
   renderTabs();
   renderSharedStatus();
-  listeners.forEach((fn) => fn(getActiveFileId()));
+  listeners.forEach((fn) => fn(activeFileId));
 }
 
 function toggleSplit() {
@@ -272,43 +315,66 @@ function collapseSplit() {
   els.panesWrap.classList.remove("split-active");
   els.splitBtn.classList.remove("active-toggle");
   activePaneId = "left";
+  const activeFileId = getActiveFileId();
+  const activeSession = activeFileId ? sessions.get(activeFileId) : null;
+  els.currentFileLabel.textContent = activeSession ? activeSession.name : "No file open";
+  renderTabs();
   renderSharedStatus();
-  listeners.forEach((fn) => fn(getActiveFileId()));
+  listeners.forEach((fn) => fn(activeFileId));
 }
 
 // -------------------- Remote updates (content + lock) --------------------
 
 async function handleFileUpdate(fileId, session, file) {
   if (!file) return; // deleted out from under us — tab stays but is now stale; closing is manual
+  if (sessions.get(fileId) !== session) return;
 
-  const iAmEditor = file.activeEditor?.userId === me.userId;
+  session.lastRemoteFile = file;
+  const seq = ++session.updateSeq;
+  const remoteLock = file.activeEditor || null;
+  const iAmEditor = remoteLock?.userId === me.userId;
+
   if (!iAmEditor) {
+    // Ignore stale pre-claim snapshots while our own optimistic claim is in flight.
+    if (session.pendingClaim && isMine(session)) return;
+
     try {
       const plaintext = await decryptText(code, file.content || "");
+      if (sessions.get(fileId) !== session || seq !== session.updateSeq) return;
+      if (session.pendingClaim && isMine(session)) return;
       if (session.model.getValue() !== plaintext) {
         session.applyingRemoteChange = true;
-        session.model.setValue(plaintext);
-        session.applyingRemoteChange = false;
+        try {
+          session.model.setValue(plaintext);
+        } finally {
+          session.applyingRemoteChange = false;
+        }
       }
       session.decryptFailed = false;
     } catch {
+      if (sessions.get(fileId) !== session || seq !== session.updateSeq) return;
       session.decryptFailed = true;
     }
+  } else {
+    session.pendingClaim = false;
   }
 
-  const newOwner = file.activeEditor?.userId || null;
-  const previousOwner = session.lock?.userId || null;
+  if (sessions.get(fileId) !== session || seq !== session.updateSeq) return;
+
+  const activeRemoteLock = isLockActive(remoteLock) ? remoteLock : null;
+  const newOwner = activeRemoteLock?.userId || null;
+  const previousOwner = isLockActive(session.lock) ? session.lock.userId : null;
   const shownInActivePane = getActiveFileId() === fileId;
   if (newOwner !== previousOwner) {
     if (newOwner && newOwner !== me.userId && shownInActivePane) {
-      notifyEditingStarted(file.activeEditor.name || "Someone");
+      notifyEditingStarted(activeRemoteLock.name || "Someone");
     }
     if ((!newOwner || newOwner === me.userId) && shownInActivePane) {
       clearEditingNotice();
     }
   }
 
-  session.lock = file.activeEditor || null;
+  session.lock = remoteLock;
 
   // Update readOnly + border state on whichever pane(s) currently show this file.
   for (const paneId of ["left", "right"]) {
@@ -335,6 +401,7 @@ function scheduleLockTimers(fileId, session) {
 
   const warnIn = Math.max(remaining - WARNING_WINDOW_MS, 0);
   session.warnTimer = setTimeout(() => {
+    if (sessions.get(fileId) !== session || !isLockActive(session.lock)) return;
     for (const paneId of ["left", "right"]) {
       const pane = panes[paneId];
       if (pane && pane.fileId === fileId) updatePaneChrome(pane, session, true);
@@ -343,12 +410,17 @@ function scheduleLockTimers(fileId, session) {
   }, warnIn);
 
   session.releaseTimer = setTimeout(() => {
+    if (sessions.get(fileId) !== session) return;
     for (const paneId of ["left", "right"]) {
       const pane = panes[paneId];
-      if (pane && pane.fileId === fileId) updatePaneChrome(pane, session);
+      if (pane && pane.fileId === fileId) {
+        pane.editorInstance.updateOptions({ readOnly: !isMine(session) });
+        updatePaneChrome(pane, session);
+      }
     }
+    renderTabs();
     if (getActiveFileId() === fileId) renderSharedStatus();
-  }, remaining);
+  }, remaining + 10);
 }
 
 // -------------------- Rendering --------------------
@@ -361,14 +433,7 @@ function updatePaneChrome(pane, session, amberWarn = false) {
 
   if (session.decryptFailed) return;
 
-  if (!session.lock) {
-    pane.wrap.classList.add("state-green");
-    pane.claimHint.classList.add("visible");
-    return;
-  }
-
-  const elapsed = Date.now() - session.lock.lastActiveAt;
-  if (elapsed > LOCK_IDLE_TIMEOUT_MS) {
+  if (!isLockActive(session.lock)) {
     pane.wrap.classList.add("state-green");
     pane.claimHint.classList.add("visible");
     return;
@@ -394,7 +459,7 @@ function renderSharedStatus(amberWarn = false) {
     return;
   }
 
-  if (!session.lock || Date.now() - session.lock.lastActiveAt > LOCK_IDLE_TIMEOUT_MS) {
+  if (!isLockActive(session.lock)) {
     els.statusDot.style.background = "var(--green)";
     els.statusText.textContent = "Open — click to claim";
     return;
@@ -418,14 +483,15 @@ function renderTabs() {
       const session = sessions.get(fileId);
       if (!session) return "";
       const isActive = getActiveFileId() === fileId;
-      const lockDot = session.lock && !isMine(session)
-        ? `<span class="tab-lock-dot" style="background:${session.lock.color};"></span>`
+      const safeId = escapeHtml(fileId);
+      const lockDot = isLockActive(session.lock) && !isMine(session)
+        ? `<span class="tab-lock-dot" style="background:${sanitizeColor(session.lock.color)};"></span>`
         : "";
       return `
-        <div class="tab-chip ${isActive ? "tab-chip-active" : ""}" data-id="${fileId}">
+        <div class="tab-chip ${isActive ? "tab-chip-active" : ""}" data-id="${safeId}">
           <span class="tab-name">${escapeHtml(session.name)}</span>
           ${lockDot}
-          <button class="tab-close-btn" data-action="close" data-id="${fileId}" title="Close tab">✕</button>
+          <button class="tab-close-btn" data-action="close" data-id="${safeId}" title="Close tab">✕</button>
         </div>`;
     })
     .join("");
@@ -462,7 +528,15 @@ export function setEditorTheme(isDark) {
 
 async function handleLocalEdit(fileId, session) {
   if (!isMine(session)) return;
-  const ciphertext = await encryptText(code, session.model.getValue());
+  const seq = ++session.editSeq;
+  const value = session.model.getValue();
+  // Keep the local lock timer alive optimistically while typing so latency
+  // doesn't cause a premature amber warning or lock drop.
+  session.lock.lastActiveAt = Date.now();
+  scheduleLockTimers(fileId, session);
+  const ciphertext = await encryptText(code, value);
+  if (sessions.get(fileId) !== session || seq !== session.editSeq || !isMine(session)) return;
   await updateFileContent(code, fileId, ciphertext);
+  if (sessions.get(fileId) !== session || seq !== session.editSeq || !isMine(session)) return;
   await refreshFileLock(code, fileId, me.userId);
 }

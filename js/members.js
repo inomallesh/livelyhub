@@ -1,4 +1,4 @@
-import { watchMembers } from "./roomUtils.js";
+import { watchMembers, sanitizeColor } from "./roomUtils.js";
 
 const els = {
   popup: document.getElementById("membersPopup"),
@@ -50,7 +50,7 @@ export function initMembers(code, me) {
         return `
           <div class="member-row ${m.online ? "" : "member-offline"}">
             <span class="member-avatar-wrap">
-              <span class="member-dot" style="background:${m.color || "var(--border-strong)"};"></span>
+              <span class="member-dot" style="background:${sanitizeColor(m.color)};"></span>
               ${m.online ? '<span class="online-badge" title="Online"></span>' : ""}
             </span>
             <span class="member-name">${escapeHtml(m.name)}${isMe ? " (you)" : ""}</span>

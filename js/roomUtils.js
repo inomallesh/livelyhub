@@ -42,6 +42,15 @@ export const MAX_ROOM_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000; // 7 days, hard cei
 export const LOCK_IDLE_TIMEOUT_MS = 5000; // 5 seconds idle before claimable
 export const WARNING_WINDOW_MS = 1500; // amber pulse window before release
 
+export function isLockActive(lock) {
+  return Boolean(lock && Date.now() - lock.lastActiveAt <= LOCK_IDLE_TIMEOUT_MS);
+}
+
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/;
+export function sanitizeColor(color, fallback = "var(--border-strong)") {
+  return typeof color === "string" && HEX_COLOR_RE.test(color) ? color : fallback;
+}
+
 function generateCode() {
   return String(Math.floor(100000 + Math.random() * 900000));
 }
@@ -117,7 +126,7 @@ export async function joinRoom(code, userId, displayName) {
     const current = existing || {};
     const usedColors = new Set(
       Object.entries(current)
-        .filter(([uid, u]) => uid !== userId && u.online) // only currently-online members compete for colors
+        .filter(([uid, u]) => uid !== userId && u && u.online) // only currently-online members compete for colors
         .map(([, u]) => u.color)
     );
 
@@ -223,8 +232,9 @@ export async function claimFileLock(code, fileId, userId, name, color) {
 export async function refreshFileLock(code, fileId, userId) {
   const lockRef = ref(db, `rooms/${code}/files/${fileId}/activeEditor`);
   await runTransaction(lockRef, (current) => {
-    if (current && current.userId === userId) {
-      return { ...current, lastActiveAt: Date.now() };
+    const now = Date.now();
+    if (current && current.userId === userId && now - current.lastActiveAt <= LOCK_IDLE_TIMEOUT_MS) {
+      return { ...current, lastActiveAt: now };
     }
     return current;
   });
@@ -251,15 +261,23 @@ export async function renameMember(code, userId, newName) {
   const nameRef = ref(db, `rooms/${code}/members/${userId}/name`);
   await set(nameRef, newName);
 
-  // If this user currently holds the write lock, keep the lock's stored
-  // name in sync too, so other users' "X is editing" label updates live.
-  const lockRef = ref(db, `rooms/${code}/activeEditor`);
-  await runTransaction(lockRef, (current) => {
-    if (current && current.userId === userId) {
-      return { ...current, name: newName };
-    }
-    return current;
-  });
+  // If this user currently holds any per-file write lock(s), keep the lock's
+  // stored name in sync so other users' "X is editing" labels update live.
+  const filesSnap = await get(ref(db, `rooms/${code}/files`));
+  if (!filesSnap.exists()) return;
+
+  const files = filesSnap.val();
+  const lockUpdates = Object.entries(files)
+    .filter(([, f]) => f && f.activeEditor?.userId === userId)
+    .map(([fileId]) =>
+      runTransaction(ref(db, `rooms/${code}/files/${fileId}/activeEditor`), (current) => {
+        if (current && current.userId === userId) {
+          return { ...current, name: newName };
+        }
+        return current;
+      })
+    );
+  await Promise.all(lockUpdates);
 }
 
 export function watchMembers(code, callback) {
@@ -295,7 +313,7 @@ export function watchMessages(code, callback) {
     const data = snap.val() || {};
     const list = Object.entries(data)
       .map(([id, msg]) => ({ id, ...msg }))
-      .sort((a, b) => a.timestamp - b.timestamp);
+      .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0));
     callback(list);
   });
 }

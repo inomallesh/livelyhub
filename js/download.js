@@ -10,7 +10,11 @@ function loadJSZipOnce() {
     const script = document.createElement("script");
     script.src = "https://cdn.jsdelivr.net/npm/jszip@3.10.1/dist/jszip.min.js";
     script.onload = () => resolve(window.JSZip);
-    script.onerror = () => reject(new Error("Failed to load the zip library."));
+    script.onerror = () => {
+      jszipPromise = null;
+      script.remove();
+      reject(new Error("Failed to load the zip library."));
+    };
     document.head.appendChild(script);
   });
   return jszipPromise;
@@ -24,7 +28,7 @@ function triggerDownload(blob, filename) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function downloadCurrentFile() {

@@ -24,7 +24,11 @@ export function loadMonaco() {
         resolve(window.monaco);
       });
     };
-    loaderScript.onerror = () => reject(new Error("Failed to load Monaco editor from CDN."));
+    loaderScript.onerror = () => {
+      monacoPromise = null;
+      loaderScript.remove();
+      reject(new Error("Failed to load Monaco editor from CDN."));
+    };
     document.head.appendChild(loaderScript);
   });
 

@@ -10,9 +10,22 @@ const els = {
 };
 
 let pyodidePromise = null;
+let runSeq = 0;
+let cleanupActiveRun = null;
+
+function stopActiveRun() {
+  if (cleanupActiveRun) {
+    cleanupActiveRun();
+    cleanupActiveRun = null;
+  }
+}
 
 function setOutputOpen(open) {
   els.outputPopup.hidden = !open;
+  if (!open) {
+    runSeq++;
+    stopActiveRun();
+  }
 }
 
 function clearOutput() {
@@ -37,14 +50,14 @@ function appendPreviewFrame() {
 
 // -------------------- JavaScript: sandboxed iframe, console captured --------------------
 
-function runJS(code) {
+function runJS(code, seq) {
   const frame = document.createElement("iframe");
   frame.style.display = "none";
   frame.setAttribute("sandbox", "allow-scripts");
   document.body.appendChild(frame);
 
   const listener = (event) => {
-    if (event.source !== frame.contentWindow) return;
+    if (seq !== runSeq || event.source !== frame.contentWindow) return;
     const { kind, args } = event.data || {};
     if (kind === "log" || kind === "error" || kind === "warn") {
       appendLine(args.join(" "), kind === "error" ? "error" : "log");
@@ -52,6 +65,7 @@ function runJS(code) {
   };
   window.addEventListener("message", listener);
 
+  const safeCode = code.replace(/<\/script/gi, "<\\/script");
   const bootstrap = `
     <script>
       ["log", "error", "warn"].forEach((method) => {
@@ -65,7 +79,7 @@ function runJS(code) {
         window.parent.postMessage({ kind: "error", args: [String(msg)] }, "*");
       };
       try {
-        ${code}
+        ${safeCode}
       } catch (err) {
         window.parent.postMessage({ kind: "error", args: [String(err)] }, "*");
       }
@@ -73,10 +87,18 @@ function runJS(code) {
   `;
   frame.srcdoc = bootstrap;
 
-  setTimeout(() => {
+  const timer = setTimeout(() => {
+    if (cleanupActiveRun === cleanup) cleanupActiveRun = null;
+    cleanup();
+  }, 5000);
+
+  function cleanup() {
+    clearTimeout(timer);
     window.removeEventListener("message", listener);
     frame.remove();
-  }, 5000);
+  }
+
+  cleanupActiveRun = cleanup;
 }
 
 // -------------------- HTML / CSS: live preview iframe --------------------
@@ -87,10 +109,11 @@ function runHTML(code) {
 }
 
 function runCSS(code) {
+  const safeCode = code.replace(/<\/style/gi, "<\\/style");
   const frame = appendPreviewFrame();
   frame.srcdoc = `
     <html>
-      <head><style>${code}</style></head>
+      <head><style>${safeCode}</style></head>
       <body>
         <h1>Sample heading</h1>
         <p>Sample paragraph text to preview your styles against.</p>
@@ -114,26 +137,41 @@ function loadPyodideOnce() {
         const pyodide = await loadPyodide();
         resolve(pyodide);
       } catch (err) {
+        pyodidePromise = null;
+        script.remove();
         reject(err);
       }
     };
-    script.onerror = () => reject(new Error("Failed to load the Python runtime."));
+    script.onerror = () => {
+      pyodidePromise = null;
+      script.remove();
+      reject(new Error("Failed to load the Python runtime."));
+    };
     document.head.appendChild(script);
   });
 
   return pyodidePromise;
 }
 
-async function runPython(code) {
+async function runPython(code, seq) {
   appendLine("Loading Python runtime (first run only, ~15-20s)...", "info");
   try {
     const pyodide = await loadPyodideOnce();
+    if (seq !== runSeq) return;
     clearOutput();
-    pyodide.setStdout({ batched: (msg) => appendLine(msg, "log") });
-    pyodide.setStderr({ batched: (msg) => appendLine(msg, "error") });
+    pyodide.setStdout({
+      batched: (msg) => {
+        if (seq === runSeq) appendLine(msg, "log");
+      },
+    });
+    pyodide.setStderr({
+      batched: (msg) => {
+        if (seq === runSeq) appendLine(msg, "error");
+      },
+    });
     await pyodide.runPythonAsync(code);
   } catch (err) {
-    appendLine(String(err), "error");
+    if (seq === runSeq) appendLine(String(err), "error");
   }
 }
 
@@ -167,14 +205,16 @@ async function handleRun() {
   const lang = languageFor(name);
   if (!lang.canRun) return;
 
+  const seq = ++runSeq;
+  stopActiveRun();
   const code = getActiveFileContent();
   els.outputTitle.textContent = `Output — ${name}`;
   clearOutput();
   setOutputOpen(true);
 
   const ext = extensionOf(name);
-  if (ext === "js") runJS(code);
+  if (ext === "js") runJS(code, seq);
   else if (ext === "html") runHTML(code);
   else if (ext === "css") runCSS(code);
-  else if (ext === "py") await runPython(code);
+  else if (ext === "py") await runPython(code, seq);
 }

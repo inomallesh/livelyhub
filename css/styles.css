@@ -829,7 +829,7 @@ button, input, textarea {
   position: fixed;
   bottom: 16px;
   right: 16px;
-  width: 340px;
+  width: min(340px, calc(100vw - 32px));
   max-height: min(70vh, 520px);
   display: flex;
   flex-direction: column;
@@ -853,7 +853,9 @@ button, input, textarea {
 @media (max-width: 740px) {
   .members-popup {
     right: 16px;
-    bottom: calc(16px + min(70vh, 520px) + 12px); /* stack above chat popup on narrow screens */
+    top: 58px;
+    bottom: auto;
+    max-height: min(45vh, 360px);
   }
 }
 
@@ -1125,7 +1127,7 @@ button, input, textarea {
 .output-popup {
   left: 16px;
   right: auto;
-  width: 420px;
+  width: min(420px, calc(100vw - 32px));
 }
 
 .output-body {

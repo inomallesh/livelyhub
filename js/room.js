@@ -81,6 +81,14 @@ function initRename(code, me) {
   });
 }
 
+function showLoadError(message) {
+  loadingView.style.display = "none";
+  roomView.style.display = "none";
+  notFoundView.querySelector("h2").textContent = "Could not open room";
+  notFoundView.querySelector("p").textContent = message;
+  notFoundView.style.display = "flex";
+}
+
 async function main() {
   if (!code || !/^\d{6}$/.test(code)) {
     loadingView.style.display = "none";
@@ -88,22 +96,29 @@ async function main() {
     return;
   }
 
-  const room = await getRoom(code);
-  if (!room) {
-    loadingView.style.display = "none";
-    notFoundView.style.display = "flex";
+  let room;
+  let me;
+  try {
+    room = await getRoom(code);
+    if (!room) {
+      loadingView.style.display = "none";
+      notFoundView.style.display = "flex";
+      return;
+    }
+
+    const userId = getUserId();
+    const saved = getSavedIdentity();
+    const chosenName = saved.name || `Guest-${userId.slice(2, 6)}`;
+    const presence = await joinRoom(code, userId, chosenName);
+    me = {
+      userId,
+      name: presence.name,
+      color: presence.color,
+    };
+  } catch (e) {
+    showLoadError(e.message || "Failed to connect to the room.");
     return;
   }
-
-  const userId = getUserId();
-  const saved = getSavedIdentity();
-  const chosenName = saved.name || `Guest-${userId.slice(2, 6)}`;
-  const presence = await joinRoom(code, userId, chosenName);
-  const me = {
-    userId,
-    name: presence.name,
-    color: presence.color,
-  };
 
   // Reveal room UI (Monaco needs the container visible/measurable before
   // .create(), so we show the shell first, then load the editor).
@@ -122,7 +137,12 @@ async function main() {
   });
   observer.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
 
-  await initFileEditor(code, me);
+  try {
+    await initFileEditor(code, me);
+  } catch (e) {
+    showLoadError(e.message || "Failed to load the editor.");
+    return;
+  }
   initFileTree(code, me);
 
   document.getElementById("sidebarToggleBtn").addEventListener("click", () => {
@@ -146,29 +166,43 @@ async function main() {
   let expiresAt = room.expiresAt;
   const createdAt = room.createdAt || Date.now();
 
+  function updateExpiryLabel() {
+    expiryLabel.textContent =
+      expiresAt === null || expiresAt === undefined
+        ? "expired"
+        : formatCountdown(expiresAt - Date.now());
+  }
+
   function refreshExtendBtn() {
-    const capped = expiresAt >= createdAt + MAX_ROOM_LIFETIME_MS;
-    extendBtn.disabled = capped;
-    extendBtn.textContent = capped ? "Max reached" : "+2h";
-    extendBtn.title = capped
-      ? "Rooms can't be extended past 7 days total"
-      : "Extend this room by 2 hours";
+    const missing = expiresAt === null || expiresAt === undefined;
+    const capped = !missing && expiresAt >= createdAt + MAX_ROOM_LIFETIME_MS;
+    extendBtn.disabled = missing || capped;
+    extendBtn.textContent = missing ? "Expired" : capped ? "Max reached" : "+2h";
+    extendBtn.title = missing
+      ? "This room has expired"
+      : capped
+        ? "Rooms can't be extended past 7 days total"
+        : "Extend this room by 2 hours";
   }
 
   watchExpiry(code, (val) => {
     expiresAt = val;
     refreshExtendBtn();
+    updateExpiryLabel();
   });
 
   refreshExtendBtn();
+  updateExpiryLabel();
 
-  setInterval(() => {
-    expiryLabel.textContent = formatCountdown(expiresAt - Date.now());
-  }, 1000);
+  setInterval(updateExpiryLabel, 1000);
 
   extendBtn.addEventListener("click", async () => {
     extendBtn.disabled = true;
-    await extendRoom(code, 2);
+    try {
+      await extendRoom(code, 2);
+    } finally {
+      refreshExtendBtn();
+    }
   });
 }
 
